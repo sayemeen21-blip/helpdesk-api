@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helpdesk</title>
+<style>
+:root{--bg:#f4f5fb;--card:#fff;--text:#1c2033;--muted:#697089;--line:#e3e5ef;--accent:#5b5bd6;--red:#d64550;--amber:#c98a10;--green:#23875a}
+[data-theme=dark]{--bg:#10121b;--card:#1a1d2a;--text:#e8eaf4;--muted:#99a0ba;--line:#2b2f41;--accent:#8b8bf5;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--text)}
+header{background:linear-gradient(120deg,#4338ca,#7c3aed);color:#fff;padding:20px}
+.wrap{max-width:1100px;margin:auto}
+header .wrap,.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+h1{margin:0;font-size:22px;flex:1}
+h2{font-size:14px;margin:0 0 10px;display:flex;justify-content:space-between}
+main{padding:20px}
+input,select,textarea,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 12px}
+button{cursor:pointer}
+.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+header button{background:#ffffff22;border-color:#ffffff55;color:#fff}
+#mode{font-size:12px;border:1px solid #ffffff66;border-radius:99px;padding:3px 10px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px}
+.stat,.card,.col{background:var(--card);border:1px solid var(--line);border-radius:12px}
+.stat{padding:14px}.stat b{display:block;font-size:26px}.stat span{color:var(--muted);font-size:13px}
+.tools{margin-bottom:16px}.tools input{flex:1;min-width:180px}
+.board{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.col{padding:12px;background:transparent;min-height:200px}
+.col.over{border:2px dashed var(--accent)}
+.card{display:block;width:100%;text-align:left;padding:12px;margin-bottom:10px;border-left:4px solid var(--green)}
+.card:hover{box-shadow:0 6px 18px #0002}
+.card.high{border-left-color:var(--red)}.card.medium{border-left-color:var(--amber)}
+.card strong{display:block;overflow-wrap:anywhere}
+small,.muted{color:var(--muted)}
+.late{color:var(--red);font-weight:600}
+dialog{width:min(560px,94vw);border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--text);padding:20px}
+dialog::backdrop{background:#0008}
+dialog label{display:block;margin:10px 0;font-size:13px;color:var(--muted)}
+dialog label>*{display:block;width:100%;margin-top:4px;color:var(--text)}
+.note{border-top:1px solid var(--line);padding:8px 0;overflow-wrap:anywhere;white-space:pre-wrap}
+#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#222;color:#fff;padding:10px 18px;border-radius:8px}
+@media(max-width:760px){.board{grid-template-columns:1fr}.col{min-height:0}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>🎧 Helpdesk</h1>
+  <span id="mode">Connecting…</span>
+  <button id="theme" aria-label="Toggle dark mode">🌓</button>
+  <button id="export">Export CSV</button>
+  <button id="add">+ New ticket</button>
+</div></header>
+<main class="wrap">
+  <section class="stats" id="stats"></section>
+  <div class="row tools">
+    <input id="q" type="search" placeholder="Search tickets" aria-label="Search">
+    <select id="fp" aria-label="Priority"><option value="">All priorities</option><option>high</option><option>medium</option><option>low</option></select>
+    <select id="fc" aria-label="Category"><option value="">All categories</option><option>network</option><option>account</option><option>hardware</option><option>software</option><option>other</option></select>
+  </div>
+  <section class="board" id="board"></section>
+  <p class="muted"><a href="https://github.com/sayemeen21-blip/helpdesk-api" style="color:inherit">Source code</a></p>
+</main>
+
+<dialog id="new"><form id="form">
+  <h2>New ticket</h2>
+  <label>Title<input name="title" minlength="3" maxlength="120" required></label>
+  <label>Description<textarea name="description" rows="3" maxlength="2000"></textarea></label>
+  <label>Your name<input name="requester" maxlength="60"></label>
+  <label>Category<select name="category"><option>network</option><option>account</option><option>hardware</option><option>software</option><option selected>other</option></select></label>
+  <label>Priority<select name="priority"><option>low</option><option selected>medium</option><option>high</option></select></label>
+  <div class="row"><button class="primary">Create</button><button type="button" data-close>Cancel</button></div>
+</form></dialog>
+<dialog id="detail"></dialog>
+<div id="toast" role="status" hidden></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const STATUS = {open:'Open', in_progress:'In progress', resolved:'Resolved'};
+const SLA = {high:4, medium:24, low:72};
+let tickets = [], live = false;
+
+// Builds elements with text only, so user input is never run as HTML
+function el(tag, props = {}, ...kids){
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+}
+function toast(msg){
+  $('toast').textContent = msg; $('toast').hidden = false;
+  setTimeout(() => $('toast').hidden = true, 3000);
+}
+
+// Demo mode: used when there is no API (e.g. static hosting)
+const store = {
+  load(){
+    try { const saved = JSON.parse(localStorage.getItem('helpdesk')); if(saved) return saved; } catch {}
+    const ago = h => new Date(Date.now() - h*36e5).toISOString();
+    const t = (id,title,category,priority,status,hours) => ({id,title,category,priority,status,description:'Sample ticket',requester:'Demo user',assignee:'',created_at:ago(hours),resolved_at:status==='resolved'?ago(0):null,comments:[]});
+    return [t(3,'Wi-Fi not connecting','network','high','open',6), t(2,'Password reset','account','medium','in_progress',3), t(1,'Printer out of toner','hardware','low','resolved',20)];
+  },
+  save(list){ try { localStorage.setItem('helpdesk', JSON.stringify(list)); } catch {} }
+};
+let demo = [];
+
+async function api(method, path, body){
+  if(live){
+    const r = await fetch(path, {method, headers:{'Content-Type':'application/json'}, body: body && JSON.stringify(body)});
+    if(!r.ok) throw new Error('Request failed (' + r.status + ')');
+    return r.status === 204 ? null : r.json();
+  }
+  const [, , id, sub] = path.split('/');
+  const t = demo.find(x => x.id === +id), stamp = new Date().toISOString();
+  if(method === 'POST' && !id) demo.unshift({...body, id: Math.max(0,...demo.map(x=>x.id))+1, status:'open', assignee:'', created_at:stamp, resolved_at:null, comments:[]});
+  if(method === 'POST' && sub) t.comments.push({...body, created_at:stamp});
+  if(method === 'PATCH') for(const [k,v] of Object.entries(body)) if(t[k] !== v){
+    t.comments.push({author:'System', body:`${k}: ${t[k]||'none'} -> ${v||'none'}`, created_at:stamp});
+    t[k] = v;
+    if(k === 'status') t.resolved_at = v === 'resolved' ? stamp : null;
+  }
+  if(method === 'DELETE') demo = demo.filter(x => x !== t);
+  if(method !== 'GET') store.save(demo);
+  return demo.map(x => {
+    const due = Date.parse(x.created_at) + SLA[x.priority]*36e5;
+    return {...x, due_at: new Date(due).toISOString(), overdue: (x.resolved_at ? Date.parse(x.resolved_at) : Date.now()) > due};
+  });
+}
+
+async function refresh(){ tickets = await api('GET','/tickets'); draw(); }
+async function act(method, path, body){
+  try { await api(method, path, body); await refresh(); return true; }
+  catch(e){ toast(e.message); return false; }
+}
+
+function sla(t){
+  if(t.status === 'resolved') return t.overdue ? 'Resolved late' : 'Resolved on time';
+  const h = Math.ceil((Date.parse(t.due_at) - Date.now())/36e5);
+  return t.overdue ? '⚠ Overdue' : `Due in ${h}h`;
+}
+
+function draw(){
+  const active = tickets.filter(t => t.status !== 'resolved');
+  const done = tickets.filter(t => t.resolved_at);
+  const avg = done.length ? (done.reduce((a,t) => a + Date.parse(t.resolved_at) - Date.parse(t.created_at), 0)/done.length/36e5).toFixed(1) + 'h' : '–';
+  $('stats').replaceChildren(...[['Total',tickets.length],['Active',active.length],['Overdue',active.filter(t=>t.overdue).length],['Avg. resolution',avg]]
+    .map(([name,value]) => el('div',{className:'stat'}, el('b',{}, String(value)), el('span',{}, name))));
+
+  const q = $('q').value.toLowerCase();
+  const shown = tickets.filter(t => (t.title+' '+t.description).toLowerCase().includes(q)
+    && (!$('fp').value || t.priority === $('fp').value) && (!$('fc').value || t.category === $('fc').value));
+
+  $('board').replaceChildren(...Object.entries(STATUS).map(([key,name]) => {
+    const list = shown.filter(t => t.status === key);
+    const col = el('div',{className:'col'}, el('h2',{}, name, el('span',{}, String(list.length))));
+    list.forEach(t => {
+      const card = el('button',{className:'card '+t.priority, draggable:true, onclick:() => open(t.id)},
+        el('small',{}, `#${t.id} · ${t.category} · ${t.priority}`),
+        el('strong',{}, t.title),
+        el('small',{className: t.overdue ? 'late' : ''}, sla(t) + (t.assignee ? ' · ' + t.assignee : '')));
+      card.ondragstart = e => e.dataTransfer.setData('text/plain', t.id);
+      col.append(card);
+    });
+    if(!list.length) col.append(el('p',{className:'muted'}, 'No tickets'));
+    col.ondragover = e => { e.preventDefault(); col.classList.add('over'); };
+    col.ondragleave = () => col.classList.remove('over');
+    col.ondrop = e => { e.preventDefault(); col.classList.remove('over'); const id = +e.dataTransfer.getData('text/plain'); if(id) act('PATCH','/tickets/'+id,{status:key}); };
+    return col;
+  }));
+}
+
+function open(id){
+  const t = tickets.find(x => x.id === id);
+  if(!t) return $('detail').close();
+  const change = async body => { if(await act('PATCH','/tickets/'+id, body)) open(id); };
+  const pick = (label, field, options) => {
+    const s = el('select',{onchange:() => change({[field]: s.value})}, ...Object.entries(options).map(([v,n]) => new Option(n,v)));
+    s.value = t[field];
+    return el('label',{}, label, s);
+  };
+  const assignee = el('input',{value:t.assignee, maxLength:60, placeholder:'Unassigned', onchange:() => change({assignee:assignee.value.trim()})});
+  const author = el('input',{placeholder:'Your name', required:true, maxLength:60});
+  const body = el('textarea',{placeholder:'Add a comment', required:true, maxLength:2000, rows:2});
+  const form = el('form',{}, el('label',{},'Name',author), el('label',{},'Comment',body), el('button',{className:'primary'},'Post'));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if(!author.value.trim() || !body.value.trim()) return;
+    if(await act('POST',`/tickets/${id}/comments`, {author:author.value.trim(), body:body.value.trim()})) open(id);
+  };
+  $('detail').replaceChildren(
+    el('h2',{}, `#${t.id} ${t.title}`),
+    el('p',{}, t.description || 'No description'),
+    el('small',{}, `${t.requester || 'Anonymous'} · ${new Date(t.created_at).toLocaleString()} · ${sla(t)}`),
+    pick('Status','status',STATUS), pick('Priority','priority',{low:'low',medium:'medium',high:'high'}),
+    el('label',{},'Assignee',assignee),
+    el('h2',{},'Activity'),
+    ...t.comments.map(c => el('div',{className:'note'}, el('small',{}, `${c.author} · ${new Date(c.created_at).toLocaleString()}`), el('div',{}, c.body))),
+    form,
+    el('div',{className:'row', style:'margin-top:14px'},
+      el('button',{onclick:() => $('detail').close()},'Close'),
+      el('button',{className:'late', onclick:async () => { if(confirm('Delete this ticket?') && await act('DELETE','/tickets/'+id)) $('detail').close(); }},'Delete')));
+  if(!$('detail').open) $('detail').showModal();
+}
+
+$('add').onclick = () => $('new').showModal();
+document.querySelector('[data-close]').onclick = () => $('new').close();
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target));
+  data.title = data.title.trim();
+  if(data.title.length < 3) return toast('Title needs at least 3 characters');
+  if(await act('POST','/tickets', data)){ e.target.reset(); $('new').close(); }
+};
+['q','fp','fc'].forEach(id => $(id).oninput = draw);
+
+$('export').onclick = () => {
+  const cols = ['id','title','category','priority','status','requester','assignee','created_at'];
+  // Prefix formula characters so spreadsheets don't execute them
+  const cell = v => { let s = String(v ?? ''); if(/^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replaceAll('"','""') + '"'; };
+  const csv = [cols, ...tickets.map(t => cols.map(c => t[c]))].map(r => r.map(cell).join(',')).join('\n');
+  el('a',{href:URL.createObjectURL(new Blob([csv],{type:'text/csv'})), download:'tickets.csv'}).click();
+};
+
+const theme = v => { document.documentElement.dataset.theme = v; try { localStorage.setItem('theme',v); } catch {} };
+let saved; try { saved = localStorage.getItem('theme'); } catch {}
+theme(saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+$('theme').onclick = () => theme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+
+(async () => {
+  try { live = (await (await fetch('health')).json()).app === 'helpdesk'; } catch {}
+  if(!live) demo = store.load();
+  $('mode').textContent = live ? '● Live API' : 'Demo mode: saved in this browser only';
+  await refresh().catch(e => toast(e.message));
+  if(live) setInterval(() => refresh().catch(() => {}), 15000);
+})();
+</script>
+</body>
+</html>
